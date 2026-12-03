@@ -7,7 +7,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{lookup_host, TcpStream, UdpSocket};
+use tokio::net::{lookup_host, TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{Mutex, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::process::Command;
 use tokio::time::timeout;
 use tokio_rustls::{
@@ -724,25 +726,58 @@ pub async fn test_http_connect(
     custom_headers: Option<String>,
     timeout_ms: Option<u64>,
 ) -> Result<String, String> {
-    validate_host(&proxy_host)?;
-    validate_host(&target_host)?;
+    let (_, _, result) = open_http_connect(
+        &proxy_host,
+        proxy_port,
+        &target_host,
+        target_port,
+        username.as_deref(),
+        password.as_deref(),
+        custom_headers.as_deref(),
+        timeout_ms,
+    )
+    .await?;
+    Ok(result)
+}
+
+async fn open_http_connect(
+    proxy_host: &str,
+    proxy_port: u16,
+    target_host: &str,
+    target_port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+    custom_headers: Option<&str>,
+    timeout_ms: Option<u64>,
+) -> Result<(TcpStream, Vec<u8>, String), String> {
+    validate_host(proxy_host)?;
+    validate_host(target_host)?;
     validate_port(proxy_port)?;
     validate_port(target_port)?;
 
     if username.is_some() != password.is_some() {
         return Err("Provide both a proxy username and password, or leave both blank.".into());
     }
-    let custom_headers = validate_custom_headers(custom_headers.as_deref().unwrap_or_default())?;
+    if let (Some(username), Some(password)) = (username, password) {
+        if username.contains(':') || username.chars().any(char::is_control) {
+            return Err("Proxy username cannot contain a colon or control characters.".into());
+        }
+        if password.chars().any(char::is_control) {
+            return Err("Proxy password cannot contain control characters.".into());
+        }
+    }
+    let custom_headers = validate_custom_headers(custom_headers.unwrap_or_default())?;
     let limit = bounded_timeout(timeout_ms);
     timeout(limit, async {
-        let mut stream = connect_to(&proxy_host, proxy_port, limit).await?;
+        let mut stream = connect_to(proxy_host, proxy_port, limit).await?;
         let target = match target_host.parse::<IpAddr>() {
             Ok(IpAddr::V6(_)) => format!("[{target_host}]:{target_port}"),
             _ => format!("{target_host}:{target_port}"),
         };
-        let mut request =
-            format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: Keep-Alive\r\n");
-        if let (Some(username), Some(password)) = (username.as_deref(), password.as_deref()) {
+        let mut request = format!(
+            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: Keep-Alive\r\n"
+        );
+        if let (Some(username), Some(password)) = (username, password) {
             let token = STANDARD.encode(format!("{username}:{password}"));
             request.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
         }
@@ -751,13 +786,35 @@ pub async fn test_http_connect(
         stream
             .write_all(request.as_bytes())
             .await
-            .map_err(|error| format!("Could not send HTTP CONNECT request: {}", network_error(&error)))?;
+            .map_err(|error| {
+                format!(
+                    "Could not send HTTP CONNECT request: {}",
+                    network_error(&error)
+                )
+            })?;
 
         let mut response = Vec::with_capacity(1024);
         let mut buffer = [0_u8; 1024];
-        let header_end = loop {
-            if let Some(end) = response.windows(4).position(|window| window == b"\r\n\r\n") {
-                break end + 4;
+        let mut consumed = 0;
+        let (header_end, status_line, status_code) = loop {
+            if let Some(end) = response[consumed..]
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            {
+                let header_end = consumed + end + 4;
+                let (status_line, status_code, _) =
+                    parse_http_response_headers(&response[consumed..header_end])?;
+                if !matches!(
+                    status_line.split_ascii_whitespace().next(),
+                    Some("HTTP/1.0" | "HTTP/1.1")
+                ) {
+                    return Err("Proxy returned an unsupported HTTP version.".into());
+                }
+                if (100..200).contains(&status_code) && status_code != 101 {
+                    consumed = header_end;
+                    continue;
+                }
+                break (header_end, status_line, status_code);
             }
             let remaining = MAX_RESPONSE_BYTES - response.len();
             if remaining == 0 {
@@ -767,28 +824,181 @@ pub async fn test_http_connect(
             let read = stream
                 .read(&mut buffer[..read_limit])
                 .await
-                .map_err(|error| format!("Could not read proxy response: {}", network_error(&error)))?;
+                .map_err(|error| {
+                    format!("Could not read proxy response: {}", network_error(&error))
+                })?;
             if read == 0 {
-                return Err("Proxy disconnected before returning an HTTP response.".into());
+                return Err("Proxy disconnected before returning a final HTTP response.".into());
             }
             response.extend_from_slice(&buffer[..read]);
         };
 
-        let (status_line, status_code, _) = parse_http_response_headers(&response[..header_end])?;
-        let version = status_line.split_ascii_whitespace().next();
-        if !matches!(version, Some("HTTP/1.0" | "HTTP/1.1")) {
-            return Err("Proxy returned an unsupported HTTP version.".into());
-        }
         if status_code == 407 {
             return Err("Proxy authentication failed (HTTP 407).".into());
         }
         if !(200..300).contains(&status_code) {
             return Err(format!("HTTP CONNECT rejected: {status_line}"));
         }
-        Ok(format!("HTTP CONNECT to {target} succeeded ({status_line})."))
+        let result = format!("HTTP CONNECT to {target} succeeded ({status_line}).");
+        Ok((stream, response.split_off(header_end), result))
     })
     .await
     .map_err(|_| "HTTP CONNECT timed out".to_string())?
+}
+
+#[derive(Default)]
+pub struct ConnectForward(Mutex<Option<ForwardListener>>);
+
+struct ForwardListener {
+    address: SocketAddr,
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for ForwardListener {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tauri::command]
+pub async fn start_connect_forward(
+    state: tauri::State<'_, ConnectForward>,
+    proxy_host: String,
+    proxy_port: u16,
+    target_host: String,
+    target_port: u16,
+    username: Option<String>,
+    password: Option<String>,
+    custom_headers: Option<String>,
+    share_address: Option<Ipv4Addr>,
+    timeout_ms: Option<u64>,
+) -> Result<String, String> {
+    let mut running = state.0.lock().await;
+    if running
+        .as_ref()
+        .is_some_and(|forward| !forward.task.is_finished())
+    {
+        return Err("Stop the active forward before starting another.".into());
+    }
+
+    if share_address.is_some_and(|address| !address.is_private() && !address.is_link_local()) {
+        return Err("Use a private or link-local IPv4 address assigned to this computer.".into());
+    }
+
+    let (probe, _, _) = open_http_connect(
+        &proxy_host,
+        proxy_port,
+        &target_host,
+        target_port,
+        username.as_deref(),
+        password.as_deref(),
+        custom_headers.as_deref(),
+        timeout_ms,
+    )
+    .await?;
+    drop(probe);
+
+    let listener = TcpListener::bind((share_address.unwrap_or(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .map_err(|error| format!("Could not open a local port: {error}"))?;
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    let forward = spawn_connect_forward(
+        listener,
+        address,
+        proxy_host,
+        proxy_port,
+        target_host,
+        target_port,
+        username,
+        password,
+        custom_headers,
+        timeout_ms,
+    );
+    *running = Some(forward);
+    Ok(address.to_string())
+}
+
+fn spawn_connect_forward(
+    listener: TcpListener,
+    address: SocketAddr,
+    proxy_host: String,
+    proxy_port: u16,
+    target_host: String,
+    target_port: u16,
+    username: Option<String>,
+    password: Option<String>,
+    custom_headers: Option<String>,
+    timeout_ms: Option<u64>,
+) -> ForwardListener {
+    let target = Arc::new((proxy_host, target_host, username, password, custom_headers));
+    let (stop, mut shutdown) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut clients = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                accepted = listener.accept(), if clients.len() < 32 => {
+                    let (mut client, _) = match accepted {
+                        Ok(connection) => connection,
+                        Err(error) => {
+                            tracing::warn!(%error, "Local forward could not accept a connection");
+                            break;
+                        }
+                    };
+                    let target = Arc::clone(&target);
+                    clients.spawn(async move {
+                        let (proxy_host, target_host, username, password, headers) = &*target;
+                        let result = async {
+                            let (mut upstream, pending, _) = open_http_connect(
+                                proxy_host, proxy_port, target_host, target_port,
+                                username.as_deref(), password.as_deref(), headers.as_deref(), timeout_ms,
+                            ).await?;
+                            client.write_all(&pending).await.map_err(|error| error.to_string())?;
+                            tokio::io::copy_bidirectional(&mut client, &mut upstream).await
+                                .map_err(|error| error.to_string())?;
+                            Ok::<_, String>(())
+                        }.await;
+                        if let Err(error) = result {
+                            tracing::warn!(%error, "Forwarded connection ended with an error");
+                        }
+                    });
+                }
+                _ = clients.join_next(), if !clients.is_empty() => {}
+            }
+        }
+        clients.shutdown().await;
+    });
+    ForwardListener {
+        address,
+        stop: Some(stop),
+        task,
+    }
+}
+
+#[tauri::command]
+pub async fn stop_connect_forward(state: tauri::State<'_, ConnectForward>) -> Result<(), String> {
+    let mut running = state.0.lock().await;
+    if let Some(mut forward) = running.take() {
+        if let Some(stop) = forward.stop.take() {
+            let _ = stop.send(());
+        }
+        let _ = (&mut forward.task).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn connect_forward_status(
+    state: tauri::State<'_, ConnectForward>,
+) -> Result<Option<String>, String> {
+    Ok(state
+        .0
+        .lock()
+        .await
+        .as_ref()
+        .filter(|forward| !forward.task.is_finished())
+        .map(|forward| forward.address.to_string()))
 }
 
 fn validate_custom_headers(headers: &str) -> Result<String, String> {
@@ -805,6 +1015,9 @@ fn validate_custom_headers(headers: &str) -> Result<String, String> {
         "proxy-connection",
         "connection",
         "content-length",
+        "transfer-encoding",
+        "upgrade",
+        "expect",
     ];
     let mut output = String::new();
     for (index, line) in headers.lines().enumerate() {
@@ -845,6 +1058,63 @@ fn validate_custom_headers(headers: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use tokio::net::{TcpListener, UdpSocket};
+
+    #[tokio::test]
+    async fn forward_skips_interim_response_and_relays_client_traffic() {
+        timeout(Duration::from_secs(5), async {
+            let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let proxy_port = proxy.local_addr().unwrap().port();
+            let mock = tokio::spawn(async move {
+                let (mut stream, _) = proxy.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(b"CONNECT example.test:443 HTTP/1.1\r\n"));
+                assert!(String::from_utf8(request).unwrap().contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+                stream
+                    .write_all(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n\r\nready")
+                    .await
+                    .unwrap();
+                let mut data = [0; 4];
+                stream.read_exact(&mut data).await.unwrap();
+                assert_eq!(&data, b"ping");
+                stream.write_all(b"pong").await.unwrap();
+                assert_eq!(stream.read(&mut data).await.unwrap(), 0);
+            });
+
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut forward = spawn_connect_forward(
+                listener,
+                address,
+                "127.0.0.1".into(),
+                proxy_port,
+                "example.test".into(),
+                443,
+                Some("user".into()),
+                Some("pass".into()),
+                None,
+                Some(1000),
+            );
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let mut greeting = [0; 5];
+            client.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(&greeting, b"ready");
+            client.write_all(b"ping").await.unwrap();
+            let mut response = [0; 4];
+            client.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response, b"pong");
+
+            forward.stop.take().unwrap().send(()).unwrap();
+            (&mut forward.task).await.unwrap();
+            assert_eq!(client.read(&mut response).await.unwrap(), 0);
+            assert!(TcpStream::connect(address).await.is_err());
+            mock.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn system_traffic_parser_sums_interfaces_and_ignores_loopback() {

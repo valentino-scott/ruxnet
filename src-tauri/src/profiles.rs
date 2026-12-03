@@ -2,7 +2,10 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -63,8 +66,24 @@ pub fn write_profiles(config_dir: &Path, profiles: &[Profile]) -> Result<(), Str
     temp.push(format!(".profiles-{}.tmp", Uuid::new_v4()));
     let json = serde_json::to_vec_pretty(profiles)
         .map_err(|e| format!("Could not serialize profiles: {e}"))?;
-    fs::write(&temp, json).map_err(|e| format!("Could not write temporary profile file: {e}"))?;
-    fs::rename(temp, path).map_err(|e| format!("Could not replace profile file: {e}"))
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
+        .open(&temp)
+        .map_err(|e| format!("Could not open temporary profile file: {e}"))?;
+    let written = file.write_all(&json);
+    drop(file);
+    let result = written
+        .map_err(|e| format!("Could not write temporary profile file: {e}"))
+        .and_then(|()| {
+            fs::rename(&temp, path).map_err(|e| format!("Could not replace profile file: {e}"))
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -74,13 +93,25 @@ mod tests {
 
     #[test]
     fn profile_round_trip() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("ruxnet-test-{nanos}"));
         let profile = Profile::new("Test".into(), "General".into(), "ssh".into());
         write_profiles(&dir, std::slice::from_ref(&profile)).unwrap();
         let loaded = read_profiles(&dir).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "Test");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(profiles_file(&dir))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

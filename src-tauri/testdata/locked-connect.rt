@@ -1,0 +1,10 @@
+{
+  "format": "ruxnet-profile-share",
+  "version": 2,
+  "cipher": "AES-256-GCM",
+  "kdf": "PBKDF2-SHA-256",
+  "iterations": 310000,
+  "salt": "0MMgZ8oCIoF7VkpZ4Z/DXA==",
+  "iv": "r/pXJ+SSZelhAiyG",
+  "ciphertext": "ALL+RsFG0lNAKAcsrX1frhReAxWosHuFVYswQYpQhNbam4WaBqel10JdgeKG+sgHtKDpB0tMRcikhASR52omhzAUQD+sRPIvoiIJd4w7hFr5nXjj9qGZqHUNDnkW/83F7bMADjLWjlcvOLPltAHmtyfZusPJnzTL5EjmcmLKrf2HXFQIX7xlyCVCTu5bEklAMyn7ykFu+uBe3i1bShRoIRFefPQe4q3xcpg7LL6uBgGJSVgS3CZFeip83k4Bqj4jXOhI4s7HYA1r0AhGrS80NeFmwlSzSbkYVX6IZffYhkFapM6wIsRl2+Jer0CtC4QGyf2CVyhuQgMTPqZhatBJ27K5BQuukK9mdI5SSAKJ+9plsf08nRZwMKB9msIBkbVzXlxU9qaNK09NLQL5KMqhszAjd75NYC0EzQKKqua5GdgEDb3DZ/xtugM5/Y4eC4MO7DqFX/8PL4MHGws3PuYktbuFcgi48UrauTjAFfPEvQmXdZPi/4RNGMblFGr05YDNRczg9Zs3nKhdT/BCAXbQLCgzG/g6osoSsX9R/BWGTL4clo4eRELR8sQma2VHeIpRN3kDwBccPhuw6lBQsTfS+fCfBUujVOcA47RKjGDuT0IJ3Y2+F1/8556ev2mtAPMHP4o="
+}

@@ -60,7 +60,8 @@ type AppSettings = {
 };
 type RtShareDialog =
   | { mode: "export"; profile: Profile; secrets: Record<string, unknown> }
-  | { mode: "import"; file: File };
+  | { mode: "import"; file: File }
+  | { mode: "run"; profile: Profile };
 type RtProfilePayload = {
   format: "ruxnet-profile";
   version: 1;
@@ -114,15 +115,15 @@ function injectorConfigFor(profile: Profile): InjectorConfig {
 }
 
 const pages = [
-  "Dashboard", "HTTP Injector", "sing-box", "Profiles", "SSH Settings", "Payload Generator", "Device ID",
-  "SSL/TLS", "Logs", "SSH Tunnel", "Proxy Manager", "V2Ray / Xray", "WireGuard", "VPN / TUN", "Settings", "About",
+  "Dashboard", "HTTP Injector", "sing-box", "Profiles", "Payload Generator", "Device ID",
+  "Logs", "Proxy Manager", "Settings", "About",
 ];
 const mobilePrimaryPages = ["Dashboard", "HTTP Injector", "sing-box", "Profiles"];
 const mobileMorePages = pages.filter((item) => !mobilePrimaryPages.includes(item));
 
 const navIcons: Record<string, string> = {
-  Dashboard: "⌂", "SSH Settings": "⌘", "HTTP Injector": "⇄", "Device ID": "▣", "Payload Generator": "⚡", "sing-box": "◎", "SSH Tunnel": "⌘", "SSL/TLS": "◇",
-  "Proxy Manager": "◉", "V2Ray / Xray": "◎", WireGuard: "⌁", "VPN / TUN": "≋",
+  Dashboard: "⌂", "HTTP Injector": "⇄", "Device ID": "▣", "Payload Generator": "⚡", "sing-box": "◎",
+  "Proxy Manager": "◉",
   Profiles: "▣", Logs: "☷", Settings: "⚙", About: "ⓘ",
 };
 
@@ -140,6 +141,10 @@ const initialSingBoxConfig = {
   outbounds: [{ type: "direct", tag: "direct" }],
   route: { final: "direct" },
 };
+function singBoxProfileConfigText(profile: Profile) {
+  const savedConfig = profile.settings.singBoxConfig;
+  return typeof savedConfig === "string" ? savedConfig : JSON.stringify(savedConfig ?? initialSingBoxConfig, null, 2);
+}
 const stoppedSingBoxStatus: SingBoxRuntimeStatus = { running: false, pid: null, logs: [] };
 
 const defaultAppSettings: AppSettings = {
@@ -205,6 +210,8 @@ const settingsStorageKey = "ruxnet.settings.v1";
 const installationIdStorageKey = "ruxnet.installationId.v1";
 const rtShareFormat = "ruxnet-profile-share";
 const rtShareVersion = 1;
+const lockedRtShareVersion = 2;
+const lockedProfileEngine = "locked-connect";
 const rtKdfIterations = 310_000;
 const rtMaxPayloadBytes = 5_000_000;
 const rtMaxFileBytes = 8_000_000;
@@ -317,7 +324,7 @@ function parseConnectPayload(payload: string): ParsedConnectPayload {
     if (name.toLowerCase() === "host") {
       if (hostHeader !== null) throw new Error("The payload may contain only one Host header.");
       hostHeader = value;
-    } else {
+    } else if (name.toLowerCase() !== "proxy-connection" || value.toLowerCase() !== "keep-alive") {
       headers.push(`${name}: ${value}`);
     }
   }
@@ -555,7 +562,7 @@ async function encryptRtProfile(
   profile: Profile,
   secrets: Record<string, unknown>,
   passphrase: string,
-  options: { expiresOn: string | null; targetDeviceId: string | null },
+  options: { expiresOn: string | null; targetDeviceId: string | null; locked: boolean },
 ): Promise<string> {
   const payload = validateRtProfilePayload({
     format: "ruxnet-profile",
@@ -577,7 +584,8 @@ async function encryptRtProfile(
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const key = await deriveRtShareKey(passphrase, salt);
-  const aad = new TextEncoder().encode(`${rtShareFormat}:${rtShareVersion}`);
+  const version = options.locked ? lockedRtShareVersion : rtShareVersion;
+  const aad = new TextEncoder().encode(`${rtShareFormat}:${version}`);
   const ciphertext = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv: bytesToArrayBuffer(iv), additionalData: bytesToArrayBuffer(aad) },
     key,
@@ -585,7 +593,7 @@ async function encryptRtProfile(
   );
   return `${JSON.stringify({
     format: rtShareFormat,
-    version: rtShareVersion,
+    version,
     cipher: "AES-256-GCM",
     kdf: "PBKDF2-SHA-256",
     iterations: rtKdfIterations,
@@ -699,6 +707,209 @@ function validateSingBoxConfigText(text: string): SingBoxValidation {
   };
 }
 
+const sshLocalProxyPort = 1080;
+
+function sshTunnelConfig(profile: Profile, secrets: Record<string, unknown> | undefined) {
+  const settings = isObjectRecord(profile.settings.ssh) ? profile.settings.ssh : {};
+  const username = typeof settings.username === "string" ? settings.username.trim() : "";
+  const hostKey = typeof settings.hostKey === "string" ? settings.hostKey.trim() : "";
+  if (!username || !hostKey) {
+    throw new Error("Open SSH Settings and save the username and trusted server public host key for this profile.");
+  }
+  const keyAuth = settings.authMethod === "private-key";
+  const credential = keyAuth ? secrets?.sshPrivateKey : secrets?.sshPassword;
+  if (typeof credential !== "string" || !credential.trim()) {
+    throw new Error(`Open SSH Settings and save this session's ${keyAuth ? "private key" : "SSH password"}.`);
+  }
+  const host = profile.server.trim();
+  const authority = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const server = parseConnectAuthority(`${authority}:${profile.port}`);
+  return JSON.stringify({
+    log: { level: "debug", timestamp: true },
+    dns: { servers: [{ type: "local", tag: "resolver" }], final: "resolver" },
+    inbounds: [{ type: "mixed", tag: "local", listen: "127.0.0.1", listen_port: sshLocalProxyPort }],
+    outbounds: [{
+      type: "ssh", tag: "tunnel", server: server.host, server_port: server.port,
+      user: username, host_key: [hostKey],
+      [keyAuth ? "private_key" : "password"]: credential,
+    }],
+    route: { final: "tunnel", default_domain_resolver: "resolver" },
+  });
+}
+
+function localTunnelProxy(config: string) {
+  const parsed: unknown = JSON.parse(config);
+  if (!isObjectRecord(parsed) || !Array.isArray(parsed.inbounds)) return null;
+  for (const inbound of parsed.inbounds) {
+    if (!isObjectRecord(inbound) || !["mixed", "socks", "http"].includes(String(inbound.type))) continue;
+    if (inbound.listen !== "127.0.0.1" && inbound.listen !== "::1") continue;
+    const port = inbound.listen_port;
+    if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65_535) continue;
+    const host = inbound.listen === "::1" ? "[::1]" : inbound.listen;
+    const label = inbound.type === "mixed" ? "SOCKS/HTTP" : inbound.type === "socks" ? "SOCKS" : "HTTP";
+    return { address: `${host}:${port}`, label: `Local ${label} proxy` };
+  }
+  return null;
+}
+
+function TunnelConnection({
+  available, busy, status, runtimeError, start, stop, visible, recheck, sshProfiles, singBoxProfiles, configure, configFor,
+}: {
+  available: boolean;
+  busy: boolean;
+  status: SingBoxRuntimeStatus;
+  runtimeError: string;
+  start: (config: string) => Promise<SingBoxRuntimeStatus | undefined>;
+  stop: () => Promise<void>;
+  visible: boolean;
+  recheck: () => Promise<void>;
+  sshProfiles: Profile[];
+  singBoxProfiles: Profile[];
+  configure: (page: "SSH Settings" | "sing-box") => void;
+  configFor: (profile: Profile) => string;
+}) {
+  const [profileId, setProfileId] = useState("");
+  const [localProxy, setLocalProxy] = useState<ReturnType<typeof localTunnelProxy>>(null);
+  const [attempted, setAttempted] = useState(false);
+  const [tunnelPid, setTunnelPid] = useState<number | null>(null);
+  const [error, setError] = useState("");
+  const [starting, setStarting] = useState(false);
+  const [stopped, setStopped] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState("");
+  const [lastLogs, setLastLogs] = useState<string[]>([]);
+  const logRef = useRef<HTMLDivElement>(null);
+  const followLogs = useRef(true);
+  const running = tunnelPid !== null && status.running && status.pid === tunnelPid;
+  const profile = sshProfiles.find((entry) => entry.id === profileId)
+    ?? singBoxProfiles.find((entry) => entry.id === profileId);
+  const sessionError = error || (running ? runtimeError : "");
+  const failed = !!sessionError || (attempted && !starting && !running && !stopped);
+  const state = starting ? "Starting" : running ? busy ? "Stopping" : "Listening" : failed ? "Failed" : "Stopped";
+
+  useEffect(() => {
+    if (tunnelPid === null || (status.running && status.pid !== tunnelPid)) return;
+    setLastLogs(status.logs);
+    if (!status.running) setTunnelPid(null);
+  }, [status, tunnelPid]);
+
+  useEffect(() => {
+    if (visible && followLogs.current && logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [lastLogs, sessionError, visible]);
+
+  async function startTunnel() {
+    if (!profile || !available || busy || starting || status.running) return;
+    setAttempted(true);
+    setStopped(false);
+    setTunnelPid(null);
+    setLastLogs([]);
+    setCopyFeedback("");
+    setError("");
+    followLogs.current = true;
+    setStarting(true);
+    try {
+      const config = configFor(profile);
+      setLocalProxy(localTunnelProxy(config));
+      const result = await start(config);
+      if (result) {
+        setLastLogs(result.logs);
+        setTunnelPid(result.pid);
+      }
+    } catch (error) {
+      setError(String(error));
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  async function stopTunnel() {
+    setStopped(true);
+    setCopyFeedback("");
+    await stop();
+  }
+
+  async function refreshDependencies() {
+    setChecking(true);
+    try {
+      await recheck();
+    } catch (error) {
+      setError(`Could not check for sing-box: ${String(error)}`);
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  async function copyAddress() {
+    try {
+      if (!localProxy) return;
+      await navigator.clipboard.writeText(localProxy.address);
+      setCopyFeedback("Copied");
+    } catch {
+      setCopyFeedback("Could not copy");
+    }
+  }
+
+  return <section className="content tunnel-workspace" hidden={!visible} aria-labelledby="tunnel-heading">
+    <div className="tunnel-workspace-grid">
+      <form className="card tunnel-setup" onSubmit={(event) => { event.preventDefault(); void startTunnel(); }}>
+        <div className="tunnel-panel-heading">
+          <h3 id="tunnel-heading">Tunnel profiles</h3>
+          <span role="status" className="tunnel-state" data-state={state}><i />{state}</span>
+        </div>
+        <fieldset className="tunnel-fields" disabled={busy || starting || running}>
+          <label>Saved tunnel profile
+            <select value={profile?.id ?? ""} onChange={(event) => setProfileId(event.target.value)} required>
+              <option value="" disabled>Select a profile</option>
+              {sshProfiles.length > 0 && <optgroup label="Secure Shell (SSH)">
+                {sshProfiles.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+              </optgroup>}
+              {singBoxProfiles.length > 0 && <optgroup label="sing-box">
+                {singBoxProfiles.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+              </optgroup>}
+            </select>
+          </label>
+        </fieldset>
+        <div className="tunnel-profile-links">
+          <button type="button" className="secondary" onClick={() => configure("SSH Settings")}>SSH Settings</button>
+          <button type="button" className="secondary" onClick={() => configure("sing-box")}>sing-box Profiles</button>
+        </div>
+        {!available && <div className="tunnel-notice">
+          <div><strong>sing-box required</strong><p>Install sing-box and make it available on PATH.</p></div>
+          <button type="button" className="secondary" disabled={checking} onClick={() => void refreshDependencies()}>{checking ? "Checking…" : "Check again"}</button>
+        </div>}
+        {status.running && !running && !starting && <div className="tunnel-notice">Stop the current session on the sing-box page before starting a tunnel.</div>}
+        <div className="tunnel-actions">
+          {running
+            ? <button key="stop" type="button" className="danger" disabled={busy} onClick={() => void stopTunnel()}>{busy ? "Stopping…" : "Stop tunnel"}</button>
+            : <button key="start" type="submit" className="primary" disabled={!profile || !available || busy || starting || status.running}>{starting ? "Starting…" : "Start tunnel"}</button>}
+        </div>
+      </form>
+      <section className="card tunnel-monitor" aria-labelledby="tunnel-logs-heading">
+        <div className="tunnel-panel-heading">
+          <h3 id="tunnel-logs-heading">Connection logs</h3>
+          {lastLogs.length > 0 && <span>{lastLogs.length} lines</span>}
+        </div>
+        <div className="tunnel-terminal" role="log" aria-labelledby="tunnel-logs-heading" tabIndex={0} ref={logRef} onScroll={(event) => {
+          const node = event.currentTarget;
+          followLogs.current = node.scrollHeight - node.scrollTop - node.clientHeight < 24;
+        }}>
+          {!attempted && !sessionError && <p className="tunnel-log-placeholder">No logs yet.</p>}
+          {attempted && <div className="tunnel-log-event">Start requested</div>}
+          {lastLogs.map((line, index) => <div className={connectionLogTone(line)} key={index}>{line}</div>)}
+          {sessionError && <div className="error">{sessionError}</div>}
+        </div>
+        {running && localProxy && <div className="tunnel-local-address">
+          <div>
+            <h3>{localProxy.label}</h3>
+            <code>{localProxy.address}</code>
+          </div>
+          <button type="button" className="secondary" onClick={() => void copyAddress()}>{copyFeedback || "Copy address"}</button>
+        </div>}
+      </section>
+    </div>
+  </section>;
+}
+
 function App() {
   const [page, setPage] = useState("Dashboard");
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
@@ -713,6 +924,8 @@ function App() {
   const [search, setSearch] = useState("");
   const [message, setMessage] = useState("");
   const [installationId, setInstallationId] = useState("");
+  const [shareLocked, setShareLocked] = useState(false);
+  const [runningLockedId, setRunningLockedId] = useState<string | null>(null);
   const [shareDialog, setShareDialog] = useState<RtShareDialog | null>(null);
   const [sharePassphrase, setSharePassphrase] = useState("");
   const [sharePassphraseConfirm, setSharePassphraseConfirm] = useState("");
@@ -729,9 +942,13 @@ function App() {
   const [singBoxRuntimeStatus, setSingBoxRuntimeStatus] = useState(stoppedSingBoxStatus);
   const [singBoxRuntimeBusy, setSingBoxRuntimeBusy] = useState(false);
   const [singBoxRuntimeError, setSingBoxRuntimeError] = useState("");
+  const [dashboardProxyUsername, setDashboardProxyUsername] = useState("");
+  const [dashboardProxyPassword, setDashboardProxyPassword] = useState("");
+  const [dashboardTimeout, setDashboardTimeout] = useState<number | null>(null);
   const [dashboardProxyHost, setDashboardProxyHost] = useState("");
   const [dashboardProxyPort, setDashboardProxyPort] = useState("8080");
   const [dashboardPayload, setDashboardPayload] = useState("");
+  const [forwardAddress, setForwardAddress] = useState<string | null>(null);
   const [dashboardConnectionBusy, setDashboardConnectionBusy] = useState(false);
   const [dashboardConnectionStatus, setDashboardConnectionStatus] = useState<"idle" | "checking" | "success" | "error">("idle");
   const [dashboardSettingsExpanded, setDashboardSettingsExpanded] = useState(false);
@@ -745,6 +962,7 @@ function App() {
   const [sshHost, setSshHost] = useState("");
   const [sshPort, setSshPort] = useState("22");
   const [sshUsername, setSshUsername] = useState("");
+  const [sshHostKey, setSshHostKey] = useState("");
   const [sshAuthMethod, setSshAuthMethod] = useState<SshAuthMethod>("password");
   const [sshPassword, setSshPassword] = useState("");
   const [sshPrivateKey, setSshPrivateKey] = useState("");
@@ -772,9 +990,106 @@ function App() {
   const [payloadMethod, setPayloadMethod] = useState<PayloadMethod>("CONNECT");
   const [payloadPath, setPayloadPath] = useState("/");
   const [injectorTab, setInjectorTab] = useState<"Home" | "Log" | "Tools" | "Help">("Home");
+  const [toolsView, setToolsView] = useState<"menu" | "diagnostics" | "tethering">("menu");
+  const isAndroid = /Android/i.test(navigator.userAgent);
+  const [androidTetherAddresses, setAndroidTetherAddresses] = useState<string[]>([]);
+  const [hotspotDevices, setHotspotDevices] = useState<string[]>([]);
+  const [hotspotDevice, setHotspotDevice] = useState("");
+  const [hotspotName, setHotspotName] = useState("Ruxnet");
+  const [hotspotPassword, setHotspotPassword] = useState("");
+  const [hotspot, setHotspot] = useState<{ ssid: string; address: string | null } | null>(null);
+  const [hotspotBusy, setHotspotBusy] = useState(false);
+  const [hotspotError, setHotspotError] = useState("");
+  const [shareAddress, setShareAddress] = useState("");
   const [diagnosticLogs, setDiagnosticLogs] = useState<DiagnosticLog[]>([]);
   const [logSearch, setLogSearch] = useState("");
   const [logFilter, setLogFilter] = useState<"ALL" | LogLevel>("ALL");
+
+  function appendDiagnosticLog(level: LogLevel, message: string, metadata?: Pick<DiagnosticLog, "protocol" | "statusCode" | "requestTarget" | "response">) {
+    const timestamp = new Date();
+    setDiagnosticLogs((current) => [{
+      id: crypto.randomUUID(),
+      timestamp: timestamp.toISOString(),
+      level,
+      message,
+      ...metadata,
+    }, ...current].slice(0, appSettings.maxDiagnosticLogs));
+  }
+
+  function openDiagnostic(protocol: ToolProtocol) {
+    setToolProtocol(protocol);
+    setToolResult(null);
+    setLiveCheck(false);
+    setToolsView("diagnostics");
+  }
+
+  async function refreshAndroidTetherAddresses() {
+    try {
+      const addresses = await invoke<string[]>("android_tethering_addresses");
+      setAndroidTetherAddresses(addresses);
+      if (addresses.length === 1) setShareAddress((current) => current || addresses[0]);
+    } catch (error) {
+      setHotspotError(String(error));
+    }
+  }
+
+  useEffect(() => {
+    if (!isAndroid || page !== "HTTP Injector" || injectorTab !== "Tools" || toolsView !== "tethering") return;
+    function refreshOnReturn() {
+      if (document.visibilityState === "visible") void refreshAndroidTetherAddresses();
+    }
+    document.addEventListener("visibilitychange", refreshOnReturn);
+    return () => document.removeEventListener("visibilitychange", refreshOnReturn);
+  }, [isAndroid, page, injectorTab, toolsView]);
+
+  async function openAndroidTetherSettings() {
+    setHotspotError("");
+    try {
+      await invoke("open_android_tethering_settings");
+    } catch (error) {
+      setHotspotError(String(error));
+    }
+  }
+
+  async function openTethering() {
+    setToolsView("tethering");
+    setLiveCheck(false);
+    setHotspotError("");
+    if (isAndroid) return refreshAndroidTetherAddresses();
+    try {
+      const devices = await invoke<string[]>("hotspot_devices");
+      setHotspotDevices(devices);
+      setHotspotDevice((current) => devices.includes(current) ? current : devices[0] ?? "");
+    } catch (error) {
+      setHotspotDevices([]);
+      setHotspotDevice("");
+      setHotspotError(String(error));
+    }
+  }
+
+  async function toggleHotspot() {
+    setHotspotBusy(true);
+    setHotspotError("");
+    try {
+      if (hotspot) {
+        await invoke("stop_hotspot");
+        setHotspot(null);
+        appendDiagnosticLog("INFO", "Wi-Fi hotspot stopped.");
+      } else {
+        const status = await invoke<{ ssid: string; address: string | null }>("start_hotspot", {
+          device: hotspotDevice, ssid: hotspotName, password: hotspotPassword,
+        });
+        setHotspot(status);
+        if (status.address) setShareAddress(status.address);
+        appendDiagnosticLog("SUCCESS", `Wi-Fi hotspot started: ${status.ssid}${status.address ? ` · ${status.address}` : ""}`);
+      }
+    } catch (error) {
+      setHotspotError(String(error));
+      appendDiagnosticLog("ERROR", `Wi-Fi hotspot: ${String(error)}`);
+    } finally {
+      setHotspotBusy(false);
+    }
+  }
 
   function recordInjectorResult(
     success: boolean,
@@ -785,13 +1100,7 @@ function App() {
       ? httpStatusLevel(metadata.statusCode) ?? (success ? "SUCCESS" : "ERROR")
       : success ? "SUCCESS" : "ERROR";
     setInjectorResult({ success, text });
-    setDiagnosticLogs((current) => [{
-      id: `${Date.now()}-${current.length}`,
-      timestamp: new Date().toISOString(),
-      level,
-      message: text,
-      ...metadata,
-    }, ...current].slice(0, appSettings.maxDiagnosticLogs));
+    appendDiagnosticLog(level, text, metadata);
   }
 
   function recordToolResult(
@@ -808,6 +1117,8 @@ function App() {
   }
 
   function recordDashboardConnectionLog(message: string) {
+    const tone = connectionLogTone(message);
+    appendDiagnosticLog(tone === "error" ? "ERROR" : tone === "warning" ? "WARNING" : tone === "success" || message.includes("listening on") ? "SUCCESS" : "INFO", message);
     const timestamp = new Date();
     setDashboardConnectionLogs((current) => [...current, {
       id: `${timestamp.getTime()}-${current.length}`,
@@ -890,11 +1201,17 @@ function App() {
     }
   }, []);
 
-  const injectorProfile = profiles.find((profile) => profile.id === injectorProfileId);
+  const injectorProfile = profiles.find((profile) => profile.id === injectorProfileId && profile.engine !== lockedProfileEngine);
   const singBoxProfiles = useMemo(
     () => profiles.filter((profile) => profile.engine.toLowerCase().replace(/[-_]/g, "") === "singbox"),
     [profiles],
   );
+  const dashboardProxyProfiles = profiles.filter((profile) => {
+    if (profile.engine === lockedProfileEngine) return false;
+    const config = injectorConfigFor(profile);
+    return config.connectionType === "http-proxy" && config.proxyHost.trim() && config.server.trim();
+  });
+  const runnableSingBoxProfiles = singBoxProfiles.filter((profile) => typeof profile.settings.singBoxConfig === "string" || isObjectRecord(profile.settings.singBoxConfig));
   const selectedSingBoxProfile = singBoxProfiles.find((profile) => profile.id === singBoxProfileId);
   const singBoxAvailable = deps.some((dependency) => dependency.name === "sing-box" && dependency.available);
   const sshProfiles = useMemo(
@@ -920,6 +1237,7 @@ function App() {
       ? selectedSshProfile.settings.ssh
       : {};
     setSshUsername(typeof config.username === "string" ? config.username : "");
+    setSshHostKey(typeof config.hostKey === "string" ? config.hostKey : "");
     setSshAuthMethod(config.authMethod === "private-key" ? "private-key" : "password");
     const secrets = sessionProfileSecrets[selectedSshProfile.id];
     setSshPassword(typeof secrets?.sshPassword === "string" ? secrets.sshPassword : "");
@@ -935,6 +1253,7 @@ function App() {
   ]);
 
   useEffect(() => {
+    if (singBoxRuntimeBusy) return;
     let active = true;
     let inFlight = false;
     const refreshSingBoxStatus = async () => {
@@ -957,7 +1276,7 @@ function App() {
       active = false;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [singBoxRuntimeBusy]);
 
   useEffect(() => {
     const logList = dashboardConnectionLogRef.current;
@@ -985,19 +1304,15 @@ function App() {
   useEffect(() => {
     if (!selectedSingBoxProfile) return;
     setSingBoxProfileName(selectedSingBoxProfile.name);
-    const savedConfig = isObjectRecord(selectedSingBoxProfile.settings)
-      ? selectedSingBoxProfile.settings.singBoxConfig
-      : undefined;
-    setSingBoxConfigText(typeof savedConfig === "string"
-      ? savedConfig
-      : JSON.stringify(savedConfig ?? initialSingBoxConfig, null, 2));
+    setSingBoxConfigText(singBoxProfileConfigText(selectedSingBoxProfile));
     setSingBoxValidation(null);
   }, [selectedSingBoxProfile?.id]);
 
   useEffect(() => {
-    if (!injectorProfileId && profiles.length > 0) {
-      const selected = profiles.find((profile) => profile.isDefault) ?? profiles[0];
-      setInjectorProfileId(selected.id);
+    if (!injectorProfileId) {
+      const eligible = profiles.filter((profile) => profile.engine !== lockedProfileEngine);
+      const preferred = eligible.find((profile) => profile.isDefault) ?? eligible[0];
+      if (preferred) setInjectorProfileId(preferred.id);
     }
   }, [injectorProfileId, profiles]);
 
@@ -1059,7 +1374,7 @@ function App() {
   }, [injectorProfile?.id]);
 
   useEffect(() => {
-    if (!liveCheck || page !== "HTTP Injector" || injectorTab !== "Tools" || toolProtocol !== "tcp") return;
+    if (!liveCheck || page !== "HTTP Injector" || injectorTab !== "Tools" || toolsView !== "diagnostics" || toolProtocol !== "tcp") return;
     let checking = false;
     const host = toolHost.trim();
     const port = Number(toolPort);
@@ -1097,7 +1412,7 @@ function App() {
       window.clearTimeout(initialTimer);
       if (interval !== undefined) window.clearInterval(interval);
     };
-  }, [appSettings.requestTimeoutMs, appSettings.tcpRepeatSeconds, injectorTab, liveCheck, page, toolHost, toolPort, toolProtocol]);
+  }, [appSettings.requestTimeoutMs, appSettings.tcpRepeatSeconds, injectorTab, liveCheck, page, toolHost, toolPort, toolProtocol, toolsView]);
 
   const filteredProfiles = useMemo(
     () => profiles.filter((p) => `${p.name} ${p.group} ${p.engine}`.toLowerCase().includes(search.toLowerCase())),
@@ -1231,6 +1546,8 @@ function App() {
   }
 
   function openRtExport(profile: Profile, additionalSecrets: Record<string, unknown> = {}) {
+    if (profile.engine === lockedProfileEngine) return;
+    setShareLocked(false);
     const secrets = {
       ...profile.sensitive,
       ...sessionProfileSecrets[profile.id],
@@ -1315,8 +1632,34 @@ function App() {
     setShareBusy(true);
     setShareError("");
     try {
-      if (shareDialog.mode === "export") {
-        const content = await encryptRtProfile(shareDialog.profile, shareDialog.secrets, sharePassphrase, {
+      if (shareDialog.mode === "run") {
+        if (forwardAddress || dashboardConnectionBusy) throw new Error("Stop the current forward before starting another.");
+        setDashboardConnectionBusy(true);
+        try {
+          const address = await invoke<string>("start_locked_profile", {
+            id: shareDialog.profile.id, passphrase: sharePassphrase, deviceId: installationId,
+          });
+          setForwardAddress(address);
+          setRunningLockedId(shareDialog.profile.id);
+          setDashboardConnectionStatus("success");
+          recordDashboardConnectionLog(`Locked profile listening on ${address}.`);
+          setMessage(`Locked profile started on ${address}.`);
+        } finally {
+          setDashboardConnectionBusy(false);
+        }
+      } else if (shareDialog.mode === "export") {
+        let exportProfile = shareDialog.profile;
+        if (shareLocked) {
+          const config = injectorConfigFor(exportProfile);
+          if (!["http-injector", "proxy"].includes(shareDialog.profile.engine)
+            || config.connectionType !== "http-proxy" || !config.proxyHost.trim() || !config.server.trim()
+            || !isObjectRecord(shareDialog.profile.settings.injector)) {
+            throw new Error("Locked export requires a configured HTTP CONNECT profile.");
+          }
+          exportProfile = { ...exportProfile, settings: { injector: config } };
+        }
+        const content = await encryptRtProfile(exportProfile, shareDialog.secrets, sharePassphrase, {
+          locked: shareLocked,
           expiresOn: shareExpiresOn || null,
           targetDeviceId: shareTargetDeviceId.trim().toLowerCase() || null,
         });
@@ -1330,32 +1673,42 @@ function App() {
         window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
         setMessage(".rt profile exported. Share the passphrase separately.");
       } else {
-        const payload = await decryptRtProfile(await shareDialog.file.text(), sharePassphrase);
-        if (payload.expiresOn && localDateString() > payload.expiresOn) {
-          throw new Error(`This profile expired on ${payload.expiresOn}.`);
+        const file = await shareDialog.file.text();
+        const envelope: unknown = JSON.parse(file);
+        if (isObjectRecord(envelope) && envelope.version === lockedRtShareVersion) {
+          await invoke("import_locked_profile", { file, passphrase: sharePassphrase, deviceId: installationId });
+          await refreshProfiles();
+          setPage("Profiles");
+          setMessage("Locked profile imported. Start it from Profiles using its passphrase.");
+        } else {
+          const payload = await decryptRtProfile(file, sharePassphrase);
+          if (payload.expiresOn && localDateString() > payload.expiresOn) {
+            throw new Error(`This profile expired on ${payload.expiresOn}.`);
+          }
+          if (payload.targetDeviceId && !installationId) {
+            throw new Error("Cannot verify the target installation ID because this app's ID is unavailable.");
+          }
+          if (payload.targetDeviceId && payload.targetDeviceId.toLowerCase() !== installationId.toLowerCase()) {
+            throw new Error("This profile is restricted to a different RustTunnel installation.");
+          }
+          const imported = {
+            ...emptyProfile(),
+            ...payload.profile,
+            id: "",
+            isDefault: false,
+            sensitive: {},
+          };
+          const saved = await invoke<Profile>("save_profile", { profile: imported });
+          setProfiles((current) => [...current, saved]);
+          setSessionProfileSecrets((current) => ({ ...current, [saved.id]: payload.secrets }));
+          if (saved.engine === "http-injector" || saved.engine === "proxy") {
+            setInjectorProfileId(saved.id);
+            const savedPassword = payload.secrets.injectorProxyPassword;
+            setProxyPassword(typeof savedPassword === "string" ? savedPassword : "");
+          }
+          setPage("Profiles");
+          setMessage("Open profile imported. Credentials remain in memory for this session.");
         }
-        if (payload.targetDeviceId && !installationId) {
-          throw new Error("Cannot verify the target installation ID because this app's ID is unavailable.");
-        }
-        if (payload.targetDeviceId && payload.targetDeviceId.toLowerCase() !== installationId.toLowerCase()) {
-          throw new Error("This profile is restricted to a different RustTunnel installation.");
-        }
-        const imported = {
-          ...emptyProfile(),
-          ...payload.profile,
-          id: "",
-          isDefault: false,
-          sensitive: {},
-        };
-        const saved = await invoke<Profile>("save_profile", { profile: imported });
-        setProfiles((current) => [...current, saved]);
-        setSessionProfileSecrets((current) => ({ ...current, [saved.id]: payload.secrets }));
-        if (saved.engine === "http-injector" || saved.engine === "proxy") {
-          setInjectorProfileId(saved.id);
-          const savedPassword = payload.secrets.injectorProxyPassword;
-          setProxyPassword(typeof savedPassword === "string" ? savedPassword : "");
-        }
-        setMessage("Encrypted .rt profile imported. Secret fields remain in memory for this session; keep the passphrase private.");
       }
       setShareDialog(null);
       setSharePassphrase("");
@@ -1364,7 +1717,7 @@ function App() {
       setShareExpiresOn("");
       setShareTargetDeviceId("");
     } catch (error) {
-      setShareError(`Could not ${shareDialog.mode === "export" ? "export" : "import"} .rt profile: ${String(error)}`);
+      setShareError(String(error));
     } finally {
       setShareBusy(false);
     }
@@ -1376,16 +1729,17 @@ function App() {
     return validation;
   }
 
-  async function startSingBoxRuntime() {
-    const validation = validateSingBoxDraft();
+  async function startSingBoxRuntime(config: string, validation = validateSingBoxConfigText(config), reportError = false) {
     if (validation.errors.length > 0) {
-      setSingBoxRuntimeError("Fix structural configuration errors before starting sing-box.");
+      const error = "Fix structural configuration errors before starting sing-box.";
+      setSingBoxRuntimeError(error);
+      if (reportError) throw new Error(error);
       return;
     }
     setSingBoxRuntimeBusy(true);
     setSingBoxRuntimeError("");
     try {
-      const status = await invoke<SingBoxRuntimeStatus>("start_sing_box", { config: singBoxConfigText });
+      const status = await invoke<SingBoxRuntimeStatus>("start_sing_box", { config });
       setSingBoxRuntimeStatus(status);
       if (status.running) {
         setMessage(`sing-box started${status.pid ? ` (PID ${status.pid})` : ""}.`);
@@ -1393,9 +1747,11 @@ function App() {
         setSingBoxRuntimeError(status.logs.slice(-3).join("\n") || "sing-box exited immediately after launch.");
         setMessage("sing-box did not remain running. Review the runtime output.");
       }
+      return status;
     } catch (error) {
       setSingBoxRuntimeError(String(error));
       setMessage(`Could not start sing-box: ${String(error)}`);
+      if (reportError) throw error;
     } finally {
       setSingBoxRuntimeBusy(false);
     }
@@ -1468,6 +1824,7 @@ function App() {
     setSshHost("");
     setSshPort("22");
     setSshUsername("");
+    setSshHostKey("");
     setSshAuthMethod("password");
     setSshPassword("");
     setSshPrivateKey("");
@@ -1502,7 +1859,7 @@ function App() {
           port,
           settings: {
             ...base.settings,
-            ssh: { username: sshUsername.trim(), authMethod: sshAuthMethod },
+            ssh: { username: sshUsername.trim(), authMethod: sshAuthMethod, hostKey: sshHostKey.trim() },
           },
           sensitive: {},
         },
@@ -1611,6 +1968,8 @@ function App() {
     }
     try {
       const profile = injectorProfile ?? { ...emptyProfile(), name: "Injector profile", engine: "http-injector" };
+      const sensitive = { ...profile.sensitive };
+      delete sensitive.injectorProxyPassword;
       const saved = await invoke<Profile>("save_profile", {
         profile: {
           ...profile,
@@ -1618,12 +1977,22 @@ function App() {
           engine: "http-injector",
           server: injectorConfig.server.trim(),
           port: injectorConfig.port,
+          sensitive,
           settings: { ...profile.settings, injector: injectorConfig },
         },
       });
       setProfiles((current) => {
         const exists = current.some((item) => item.id === saved.id);
         return exists ? current.map((item) => item.id === saved.id ? saved : item) : [...current, saved];
+      });
+      setSessionProfileSecrets((current) => {
+        const secrets = { ...current[saved.id] };
+        if (injectorConfig.connectionType === "http-proxy" && proxyPassword) {
+          secrets.injectorProxyPassword = proxyPassword;
+        } else {
+          delete secrets.injectorProxyPassword;
+        }
+        return { ...current, [saved.id]: secrets };
       });
       setInjectorProfileId(saved.id);
       setMessage("Injector profile saved.");
@@ -1747,12 +2116,80 @@ function App() {
     }
   }
 
-  async function connect() {
+  function loadDashboardProxyProfile(profileId: string) {
+    const profile = dashboardProxyProfiles.find((entry) => entry.id === profileId);
+    if (!profile) return;
+    const config = injectorConfigFor(profile);
+    const host = config.server.trim();
+    const authority = `${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${config.port}`;
+    const password = sessionProfileSecrets[profile.id]?.injectorProxyPassword
+      ?? profile.sensitive.injectorProxyPassword;
+    setDashboardProxyHost(config.proxyHost);
+    setDashboardProxyPort(String(config.proxyPort));
+    setDashboardProxyUsername(config.proxyUsername);
+    setDashboardProxyPassword(typeof password === "string" ? password : "");
+    setDashboardTimeout(config.timeoutMs);
+    setDashboardPayload([`CONNECT ${authority} HTTP/1.1`, `Host: ${authority}`, config.customHeaders.trim()]
+      .filter(Boolean).join("\n"));
+    setMessage(`Loaded ${profile.name} into dashboard settings.`);
+  }
+
+  async function copyForwardAddress() {
+    if (!forwardAddress) return;
+    try {
+      await navigator.clipboard.writeText(forwardAddress);
+      setMessage("Local tunnel address copied.");
+    } catch (error) {
+      setMessage(`Could not copy the local address: ${String(error)}`);
+    }
+  }
+
+  useEffect(() => {
+    if (dashboardConnectionBusy) return;
+    let cancelled = false;
+    async function refreshForwardStatus() {
+      try {
+        const address = await invoke<string | null>("connect_forward_status");
+        if (cancelled) return;
+        setForwardAddress(address);
+        setDashboardConnectionStatus((status) =>
+          address ? "success" : status === "success" ? "idle" : status,
+        );
+      } catch {
+        // A failed status request does not establish whether the forward is still running.
+      }
+    }
+    void refreshForwardStatus();
+    const timer = window.setInterval(refreshForwardStatus, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [dashboardConnectionBusy]);
+
+  async function connect(lanAddress: string | null = null) {
+    setDashboardConnectionBusy(true);
     setDashboardConnectionLogsVisible(true);
+
+    if (forwardAddress) {
+      try {
+        await invoke("stop_connect_forward");
+        setForwardAddress(null);
+        setRunningLockedId(null);
+        setDashboardConnectionStatus("idle");
+        recordDashboardConnectionLog("TCP forward stopped.");
+      } catch (error) {
+        recordDashboardConnectionLog(`Could not stop TCP forward: ${String(error)}`);
+      } finally {
+        setDashboardConnectionBusy(false);
+      }
+      return;
+    }
+
+    setRunningLockedId(null);
     setDashboardConnectionLogs([]);
     setDashboardConnectionStatus("checking");
-    setDashboardConnectionBusy(true);
-    recordDashboardConnectionLog("Connection check started.");
+    recordDashboardConnectionLog("Connecting to the HTTP proxy.");
     try {
       const proxyHost = dashboardProxyHost.trim();
       const proxyPort = Number(dashboardProxyPort);
@@ -1760,28 +2197,29 @@ function App() {
       if (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535) {
         throw new Error("Proxy port must be between 1 and 65535.");
       }
+      if (dashboardTimeout !== null && (!Number.isInteger(dashboardTimeout) || dashboardTimeout < 100 || dashboardTimeout > 60_000)) {
+        throw new Error("CONNECT timeout must be between 100 and 60000 ms.");
+      }
       const payload = parseConnectPayload(dashboardPayload);
 
       recordDashboardConnectionLog(`Proxy: ${proxyHost}:${proxyPort}`);
-      recordDashboardConnectionLog(`Request: CONNECT ${payload.targetHost}:${payload.targetPort} HTTP/1.1`);
-      const result = await invoke<string>("test_http_connect", {
+      const address = await invoke<string>("start_connect_forward", {
         proxyHost,
         proxyPort,
+        shareAddress: lanAddress,
         targetHost: payload.targetHost,
         targetPort: payload.targetPort,
-        username: null,
-        password: null,
         customHeaders: payload.customHeaders || null,
-        timeoutMs: appSettings.requestTimeoutMs,
+        username: dashboardProxyUsername.trim() || null,
+        password: dashboardProxyPassword || null,
+        timeoutMs: dashboardTimeout ?? appSettings.requestTimeoutMs,
       });
-      recordDashboardConnectionLog(result);
+      setForwardAddress(address);
+      recordDashboardConnectionLog(`TCP forward listening on ${address}.`);
       setDashboardConnectionStatus("success");
-      setMessage("HTTP CONNECT check succeeded. No persistent tunnel was started.");
     } catch (error) {
-      const message = String(error);
-      recordDashboardConnectionLog(`Connection check failed: ${message}`);
+      recordDashboardConnectionLog(`Could not start TCP forward: ${String(error)}`);
       setDashboardConnectionStatus("error");
-      setMessage(`HTTP CONNECT check failed: ${message}`);
     } finally {
       setDashboardConnectionBusy(false);
     }
@@ -1856,6 +2294,7 @@ function App() {
       setMessage(`Could not copy request: ${String(error)}`);
     }
   }
+  const sharingForward = Boolean(forwardAddress && !forwardAddress.startsWith("127.0.0.1:"));
   const diagnosticLogPanel = (
     <div className="diagnostic-log-panel">
       <div className="log-toolbar">
@@ -1864,14 +2303,24 @@ function App() {
           <option value="ALL">All levels</option>
           {(["INFO", "SUCCESS", "WARNING", "ERROR", "DEBUG"] as const).map((level) => <option key={level} value={level}>{level}</option>)}
         </select>
+        {page === "HTTP Injector" && <button className="secondary" disabled={filteredLogs.length === 0} onClick={async () => {
+          try {
+            const lines = [...filteredLogs].reverse().map((entry) =>
+              `[${new Date(entry.timestamp).toLocaleTimeString()}] ${entry.message}`);
+            await navigator.clipboard.writeText(lines.join("\n"));
+            setMessage("Visible log entries copied.");
+          } catch (error) {
+            setMessage(`Could not copy log entries: ${String(error)}`);
+          }
+        }}>Copy</button>}
         <button className="secondary" onClick={exportDiagnosticLogs}>Export</button>
         <button className="secondary" onClick={() => { setDiagnosticLogs([]); setInjectorResult(null); setToolResult(null); }}>Clear</button>
       </div>
-      <div className="diagnostic-log-list">
-        {filteredLogs.map((entry) => (
+      <div className="diagnostic-log-list" role="log" aria-label="Diagnostic activity" aria-live="polite">
+        {(page === "HTTP Injector" ? [...filteredLogs].reverse() : filteredLogs).map((entry) => (
           <div key={entry.id} className="diagnostic-log-entry">
             <div className="diagnostic-log-row">
-              <time>{new Date(entry.timestamp).toLocaleTimeString()}</time>
+              <time dateTime={entry.timestamp}>{page === "HTTP Injector" ? "[" : ""}{new Date(entry.timestamp).toLocaleTimeString()}{page === "HTTP Injector" ? "]" : ""}</time>
               <b className={`log-level ${entry.level.toLowerCase()}`}>{entry.level}</b>
               <span className="log-protocol">{entry.protocol?.replace("-", " ").toUpperCase() ?? ""}</span>
               <b className={`log-status ${httpStatusClass(entry.statusCode)}`} title={entry.response?.statusLine}>
@@ -1928,7 +2377,7 @@ function App() {
               setPage(targetPage);
               setMobileMoreOpen(false);
             }}>
-              <span>{navIcons[item]}</span><small>{item === "HTTP Injector" ? "Tools" : item}</small>
+              <span>{navIcons[item]}</span><small>{item === "HTTP Injector" ? "Injector" : item}</small>
             </button>
           );
         })}
@@ -1960,49 +2409,56 @@ function App() {
 
         {page === "Dashboard" && (
           <section className="content dashboard-content">
-            <div className={`dashboard-grid${dashboardSettingsExpanded ? " dashboard-grid-expanded" : ""}`}>
+            <div className="dashboard-grid">
               <div className="card status-card">
                 <div className="card-heading">
-                  <h2>Connection</h2>
-                  <span className={`live-indicator ${dashboardConnectionStatus === "error" ? "error" : dashboardConnectionStatus === "idle" ? "idle" : ""}`}>
-                    <i />{dashboardConnectionStatus === "checking" ? "Checking" : dashboardConnectionStatus === "success" ? "Reachable" : dashboardConnectionStatus === "error" ? "Failed" : "Not connected"}
+                  <h2>TCP forwarding</h2>
+                  <span role="status" className={`live-indicator ${dashboardConnectionStatus === "error" ? "error" : dashboardConnectionStatus === "idle" ? "idle" : ""}`}>
+                    <i />{dashboardConnectionStatus === "checking" ? "Starting" : dashboardConnectionStatus === "success" ? "Listening" : dashboardConnectionStatus === "error" ? "Failed" : "Not connected"}
                   </span>
                 </div>
-                <div className="connection-summary">
-                  <span className={`status-dot ${dashboardConnectionStatus === "checking" ? "checking" : dashboardConnectionStatus === "success" ? "" : "offline"}`} />
-                  {dashboardConnectionStatus === "checking"
-                    ? "Sending one HTTP CONNECT request to the configured proxy."
-                    : dashboardConnectionStatus === "success"
-                      ? "Proxy accepted the request. This check does not keep a tunnel open."
-                      : dashboardConnectionStatus === "error"
-                        ? "The check failed. Review the connection log for details."
-                        : "Start runs a one-off HTTP CONNECT check; no persistent tunnel is created."}
-                </div>
-                <div className="detail-row">
+                {dashboardConnectionStatus === "error" && <p className="connection-summary">Review the TCP forwarding logs.</p>}
+                {(dashboardProxyHost.trim() || (runningLockedId && forwardAddress)) && <div className="detail-row">
                   <span>Proxy</span>
-                  <b>{dashboardProxyHost.trim() ? `${dashboardProxyHost.trim()}:${dashboardProxyPort || "—"}` : "Not configured"}</b>
-                </div>
-                <div className="detail-row">
-                  <span>Request</span>
-                  <b>HTTP CONNECT · one-off check</b>
-                </div>
-                <button className="connect-wide" disabled={dashboardConnectionBusy} onClick={connect}>
-                  <span aria-hidden="true">{dashboardConnectionBusy ? "…" : "▶"}</span>{dashboardConnectionBusy ? "Checking…" : "Start"}
+                  <b>{runningLockedId && forwardAddress ? "Locked profile" : `${dashboardProxyHost.trim()}:${dashboardProxyPort || "—"}`}</b>
+                </div>}
+                {forwardAddress && <div className="detail-row">
+                  <span>{sharingForward ? "Shared address" : "Local address"}</span>
+                  <button className="secondary" onClick={copyForwardAddress} aria-label={`Copy local address ${forwardAddress}`}>{forwardAddress} · Copy</button>
+                </div>}
+                <button className="connect-wide" disabled={dashboardConnectionBusy} onClick={() => void connect()}>
+                  <span aria-hidden="true">{dashboardConnectionBusy ? "…" : forwardAddress ? "■" : "▶"}</span>{dashboardConnectionBusy ? (forwardAddress ? "Stopping…" : "Starting…") : forwardAddress ? "Stop forward" : "Start forward"}
                 </button>
-                <details className="dashboard-connect-settings" onToggle={(event) => setDashboardSettingsExpanded(event.currentTarget.open)}>
+                <details className="dashboard-connect-settings" open={dashboardSettingsExpanded} onToggle={(event) => setDashboardSettingsExpanded(event.currentTarget.open)}>
                   <summary>Proxy and payload settings</summary>
-                  <div className="dashboard-connect-fields">
+                  <fieldset className="dashboard-connect-fields" disabled={dashboardConnectionBusy || Boolean(forwardAddress)}>
+                    {dashboardProxyProfiles.length > 0 && <label className="dashboard-payload-field">Load saved HTTP proxy settings
+                      <select value="" onChange={(event) => loadDashboardProxyProfile(event.target.value)}>
+                        <option value="" disabled>Select a profile</option>
+                        {dashboardProxyProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
+                      </select>
+                    </label>}
                     <label>Proxy host
                       <input autoCapitalize="none" autoCorrect="off" spellCheck={false} value={dashboardProxyHost} onChange={(event) => setDashboardProxyHost(event.target.value)} placeholder="proxy.example.com" />
                     </label>
                     <label>Proxy port
                       <input type="number" min="1" max="65535" step="1" value={dashboardProxyPort} onChange={(event) => setDashboardProxyPort(event.target.value)} />
                     </label>
+                    <label>Proxy username
+                      <input value={dashboardProxyUsername} onChange={(event) => setDashboardProxyUsername(event.target.value)} autoComplete="username" />
+                    </label>
+                    <label>Proxy password
+                      <input type="password" value={dashboardProxyPassword} onChange={(event) => setDashboardProxyPassword(event.target.value)} autoComplete="off" />
+                    </label>
+                    <label>CONNECT timeout (ms)
+                      <input type="number" min="100" max="60000" value={dashboardTimeout ?? ""} placeholder={String(appSettings.requestTimeoutMs)} onChange={(event) => setDashboardTimeout(event.target.value === "" ? null : Number(event.target.value))} />
+                    </label>
                     <label className="dashboard-payload-field">HTTP CONNECT payload
                       <textarea rows={5} value={dashboardPayload} onChange={(event) => setDashboardPayload(event.target.value)} spellCheck={false} placeholder={"CONNECT example.com:443 HTTP/1.1\nHost: example.com:443\nUser-Agent: RustTunnel/0.1"} />
                     </label>
-                    <p className="dashboard-connect-note">Standard HTTP CONNECT only. The destination comes from the request line; custom headers are validated. Arbitrary raw payloads and request bodies are not sent.</p>
-                  </div>
+                    <button className="secondary dashboard-payload-field" onClick={() => { setPayloadMethod("CONNECT"); setPage("Payload Generator"); }}>Generate CONNECT request</button>
+                    <p className="dashboard-connect-note">The CONNECT request line sets the destination. Only enter Basic credentials for a trusted proxy on a trusted network.</p>
+                  </fieldset>
                 </details>
               </div>
 
@@ -2044,23 +2500,13 @@ function App() {
                 </div>
               </div>
 
-              <div className="card dependency-card">
-                <div className="card-heading"><h2>Dependencies</h2><span className="system-count">{deps.length === 0 ? "Checking" : `${deps.length - missingDeps.length}/${deps.length} ready`}</span></div>
-                <div className="dependency-list">
-                  {deps.map((dep) => <div key={dep.name}><span className="dependency-name"><i className={dep.available ? "ok-dot" : "warn-dot"} />{dep.name}</span><b className={dep.available ? "ok" : "warn"}>{dep.available ? "Available" : "Missing"}</b></div>)}
-                </div>
-                {missingDeps.length > 0 && <p className="muted">Missing engines are reported here. Related features remain unavailable until installed.</p>}
-                {deps.length === 0 && <p className="muted">Checking installed network engines…</p>}
-              </div>
-
               {dashboardConnectionLogsVisible && <div className="card active-profile-card tunnel-log-card" ref={dashboardConnectionCardRef}>
                 <div className="card-heading">
-                  <h2>Connection logs</h2>
+                  <h2>TCP forwarding logs</h2>
                   <span className={`live-indicator ${dashboardConnectionStatus === "error" ? "error" : dashboardConnectionStatus === "idle" ? "idle" : ""}`}>
-                    <i />{dashboardConnectionStatus === "checking" ? "Checking" : dashboardConnectionStatus === "success" ? "Complete" : "Failed"}
+                    <i />{dashboardConnectionStatus === "checking" ? "Starting" : dashboardConnectionStatus === "success" ? "Listening" : dashboardConnectionStatus === "error" ? "Failed" : "Stopped"}
                   </span>
                 </div>
-                <p className="tunnel-log-caption">Logs appear after Start is pressed · {dashboardConnectionLogs.length} entries</p>
                 <div className="dashboard-connection-log-list" ref={dashboardConnectionLogRef} role="log" aria-live="polite">
                   {dashboardConnectionLogs.map((entry) => (
                     <div className={`dashboard-connection-log-line ${connectionLogTone(entry.message)}`} key={entry.id} title={entry.message}>
@@ -2073,6 +2519,23 @@ function App() {
           </section>
         )}
 
+        <TunnelConnection
+          available={singBoxAvailable}
+          busy={singBoxRuntimeBusy}
+          status={singBoxRuntimeStatus}
+          runtimeError={singBoxRuntimeError}
+          start={(config) => startSingBoxRuntime(config, undefined, true)}
+          stop={stopSingBoxRuntime}
+          visible={page === "Dashboard"}
+          recheck={async () => setDeps(await invoke<Dependency[]>("check_dependencies"))}
+          sshProfiles={sshProfiles}
+          singBoxProfiles={runnableSingBoxProfiles}
+          configure={setPage}
+          configFor={(profile) => profile.engine.toLowerCase() === "ssh"
+            ? sshTunnelConfig(profile, sessionProfileSecrets[profile.id])
+            : singBoxProfileConfigText(profile)}
+        />
+
         {page === "Profiles" && (
           <section className="content">
             <div className="toolbar">
@@ -2084,21 +2547,41 @@ function App() {
                 event.target.value = "";
               }} /></label>
               <button className="secondary" title="Unencrypted backup of all saved profile data" onClick={exportProfiles}>Export JSON backup</button>
+              <button className="secondary" onClick={() => setPage("SSH Settings")}>SSH Settings</button>
               <button className="primary" onClick={() => setEditor(emptyProfile())}>New Profile</button>
             </div>
-            <p className="profile-share-note">Share one profile with encrypted .rt files. JSON backups are unencrypted and may contain sensitive profile data.</p>
+            <p className="profile-share-note">Share one profile with encrypted .rt files. JSON backups include open profiles and may contain sensitive profile data. Keep the original .rt file for locked profiles.</p>
             <div className="profile-grid">
               {filteredProfiles.map((profile) => (
                 <article className="profile-card" key={profile.id}>
-                  <div className="profile-top"><span className="engine-badge">{profile.engine.toUpperCase()}</span>{profile.isDefault && <b className="default-tag">DEFAULT</b>}</div>
-                  <h2>{profile.name}</h2><p>{profile.server || "No server"}{profile.port ? `:${profile.port}` : ""}</p>
-                  <span className="muted">{profile.group}</span>
-                  <div className="profile-actions">
-                    <button onClick={() => setEditor(profile)}>Edit</button>
-                    <button onClick={() => duplicateProfile(profile.id)}>Duplicate</button>
-                    <button className="danger" onClick={() => deleteProfile(profile.id)}>Delete</button>
-                  </div>
-                  <button className="secondary share-profile-button" onClick={() => openRtExport(profile)}>Share encrypted .rt</button>
+                  <div className="profile-top"><span className="engine-badge">{profile.engine === lockedProfileEngine ? "LOCKED" : profile.engine.toUpperCase()}</span>{profile.isDefault && <b className="default-tag">DEFAULT</b>}</div>
+                  <h2>{profile.name}</h2>
+                  {profile.engine === lockedProfileEngine ? <>
+                    {runningLockedId === profile.id && forwardAddress && <button className="secondary" onClick={copyForwardAddress}>{forwardAddress} · Copy</button>}
+                    <div className="profile-actions">
+                      {runningLockedId === profile.id && forwardAddress
+                        ? <button disabled={dashboardConnectionBusy} onClick={() => void connect()}>Stop</button>
+                        : <button disabled={dashboardConnectionBusy || Boolean(forwardAddress)} onClick={() => {
+                          setSharePassphrase("");
+                          setShareError("");
+                          setShareDialog({ mode: "run", profile });
+                        }}>Start locked profile</button>}
+                      <button className="danger" disabled={Boolean(runningLockedId === profile.id && forwardAddress)} onClick={() => void deleteProfile(profile.id)}>Delete</button>
+                    </div>
+                  </> : <>
+                    <p>{profile.server || "No server"}{profile.port ? `:${profile.port}` : ""}</p>
+                    <span className="muted">{profile.group}</span>
+                    <div className="profile-actions">
+                      <button onClick={() => setEditor(profile)}>Edit</button>
+                      <button onClick={() => duplicateProfile(profile.id)}>Duplicate</button>
+                      <button className="danger" onClick={() => deleteProfile(profile.id)}>Delete</button>
+                    </div>
+                    <details className="dashboard-connect-settings">
+                      <summary>View configuration</summary>
+                      <pre className="payload-preview">{JSON.stringify({ engine: profile.engine, server: profile.server, port: profile.port, settings: profile.settings, credentials: { ...profile.sensitive, ...sessionProfileSecrets[profile.id] } }, null, 2)}</pre>
+                    </details>
+                    <button className="secondary share-profile-button" onClick={() => openRtExport(profile)}>Share encrypted .rt</button>
+                  </>}
                 </article>
               ))}
               {filteredProfiles.length === 0 && <div className="empty-state"><span>▣</span><h2>No profiles found</h2><p>Create a profile, import a JSON backup, or open an encrypted .rt share.</p></div>}
@@ -2147,6 +2630,10 @@ function App() {
                   </div>
                   <label>Username
                     <input value={sshUsername} onChange={(event) => setSshUsername(event.target.value)} placeholder="account name" autoComplete="username" />
+                  </label>
+                  <label>Trusted server public host key
+                    <input value={sshHostKey} onChange={(event) => setSshHostKey(event.target.value)} placeholder="ssh-ed25519 AAAA…" spellCheck={false} autoCapitalize="none" autoCorrect="off" />
+                    <span className="field-note">Required when starting this profile from the dashboard.</span>
                   </label>
                   <label>Authentication method
                     <select value={sshAuthMethod} onChange={(event) => setSshAuthMethod(event.target.value as SshAuthMethod)}>
@@ -2248,7 +2735,7 @@ function App() {
                 <button className="secondary" onClick={() => { validateSingBoxDraft(); }}>Validate</button>
                 <button className="secondary" onClick={exportSingBoxConfig}>Export JSON</button>
                 <button className="primary" onClick={saveSingBoxConfig}>Save profile</button>
-                <button className="primary singbox-run-button" disabled={!singBoxAvailable || singBoxRuntimeBusy || singBoxRuntimeStatus.running} onClick={startSingBoxRuntime}>
+                <button className="primary singbox-run-button" disabled={!singBoxAvailable || singBoxRuntimeBusy || singBoxRuntimeStatus.running} onClick={() => void startSingBoxRuntime(singBoxConfigText, validateSingBoxDraft())}>
                   {singBoxRuntimeBusy && !singBoxRuntimeStatus.running ? "Starting…" : deps.length === 0 ? "Checking engine…" : singBoxAvailable ? "Start sing-box" : "Engine missing"}
                 </button>
                 <button className="secondary" disabled={singBoxRuntimeBusy || !singBoxRuntimeStatus.running} onClick={stopSingBoxRuntime}>
@@ -2318,11 +2805,11 @@ function App() {
           </section>
         )}
 
-        {page === "HTTP Injector" && (
-          <section className="content injector-content">
+        <section hidden={page !== "HTTP Injector"} className={`content injector-content${injectorTab === "Home" ? "" : " injector-content-secondary"}`}>
             <div className="dashboard-intro">
-              <div><h2>HTTP Injector</h2><p>Configure and verify standard HTTP CONNECT proxy profiles.</p></div>
+              <div><h2>HTTP Injector</h2><p>Start a tunnel or verify an HTTP CONNECT proxy.</p></div>
               <div className="injector-profile-actions">
+                <button className="secondary" onClick={() => setPage("Dashboard")}>Tunnel connection</button>
                 <select aria-label="Injector profile" value={injectorProfileId} onChange={(event) => {
                   const selected = profiles.find((profile) => profile.id === event.target.value);
                   if (selected) {
@@ -2336,7 +2823,7 @@ function App() {
                   }
                 }}>
                   {profiles.length === 0 && <option value="">No injector profiles</option>}
-                  {profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
+                  {profiles.filter((profile) => profile.engine !== lockedProfileEngine).map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
                 </select>
                 <button className="secondary" onClick={createInjectorProfile}>New profile</button>
                 <button className="secondary" onClick={openInjectorRtExport}>Share .rt</button>
@@ -2349,6 +2836,7 @@ function App() {
                 <button key={tab} role="tab" aria-selected={injectorTab === tab} className={injectorTab === tab ? "injector-tab active" : "injector-tab"} onClick={() => setInjectorTab(tab)}>{tab}</button>
               ))}
             </div>
+
 
             {injectorTab === "Home" && <div className="injector-grid">
               <div className="card injector-form">
@@ -2409,12 +2897,74 @@ function App() {
                     {injectorConfig.connectionType === "http-proxy" ? "Test HTTP CONNECT" : "Test TCP connection"}
                   </button>
                   {injectorResult && <div className={injectorResult.success ? "diagnostic-result success" : "diagnostic-result failure"}>{injectorResult.text}</div>}
-                  <p className="muted">A successful check verifies reachability only. This build does not create a persistent tunnel or route device traffic.</p>
+                  <p className="muted">For a persistent HTTP CONNECT forward, start the connection on the Dashboard.</p>
                 </div>
               </div>
             </div>}
 
-            {injectorTab === "Tools" && <section className="injector-tools">
+            {injectorTab === "Tools" && toolsView === "menu" && <section className="injector-tools injector-tool-menu" aria-label="Network tools">
+              <button onClick={() => openDiagnostic("response-check")}><span><strong>Host Checker</strong><small>HTTP status, response headers, and TLS details</small></span><span aria-hidden="true">›</span></button>
+              <button onClick={() => openDiagnostic("tls")}><span><strong>TLS Handshake</strong><small>Verify a server certificate and inspect its TLS version and cipher</small></span><span aria-hidden="true">›</span></button>
+              <button onClick={() => openDiagnostic("dns")}><span><strong>DNS Lookup</strong><small>Resolve a hostname with the system or a selected DNS server</small></span><span aria-hidden="true">›</span></button>
+              <button onClick={() => void openTethering()}><span><strong>Tethering Tools</strong><small>Wi-Fi hotspot and Hotshare</small></span><span aria-hidden="true">›</span></button>
+              <button onClick={() => openDiagnostic(toolProtocol)}><span><strong>Diagnostics</strong><small>TCP, ping, TLS, and HTTP CONNECT checks</small></span><span aria-hidden="true">›</span></button>
+              <button onClick={() => setPage("Dashboard")}><span><strong>Network Activity</strong><small>Live upload and download rates</small></span><span aria-hidden="true">›</span></button>
+            </section>}
+
+            {injectorTab === "Tools" && toolsView === "tethering" && <section className="injector-tools">
+              <div className="tool-section-heading"><button className="secondary" onClick={() => setToolsView("menu")}>‹ Tools</button><h2>Tethering Tools</h2></div>
+              <div className="injector-tether-grid">
+                {isAndroid ? <div className="card injector-form">
+                  <div className="card-heading"><h2>Android hotspot and tethering</h2></div>
+                  <p className="muted">Turn on Wi-Fi hotspot, USB tethering, or Bluetooth tethering in Android Settings. Connect your other device, then return to Hotshare. If the phone address is missing, enter the gateway address shown on the connected device.</p>
+                  <div className="tool-run-row">
+                    <button className="primary" onClick={() => void openAndroidTetherSettings()}>Open Android tethering settings</button>
+                    <button className="secondary" onClick={() => void refreshAndroidTetherAddresses()}>Refresh network addresses</button>
+                  </div>
+                  {hotspotError && <p role="alert" className="diagnostic-result failure">{hotspotError}</p>}
+                </div> :                 <div className="card injector-form">
+                  <div className="card-heading"><h2>Wi-Fi hotspot</h2><span role="status">{hotspot ? "Active" : "Stopped"}</span></div>
+                  <p className="muted">Share this computer’s internet connection through a compatible Wi-Fi adapter. Starting a hotspot can disconnect that adapter from its current Wi-Fi network.</p>
+                  <fieldset className="injector-fields tether-fields" disabled={hotspotBusy || Boolean(hotspot)}>
+                    <label>Wi-Fi adapter<select value={hotspotDevice} onChange={(event) => setHotspotDevice(event.target.value)}>
+                      <option value="" disabled>No adapter selected</option>
+                      {hotspotDevices.map((device) => <option key={device}>{device}</option>)}
+                    </select></label>
+                    <label>Network name<input value={hotspotName} onChange={(event) => setHotspotName(event.target.value)} maxLength={32} /></label>
+                    <label>Wi-Fi password<input type="password" value={hotspotPassword} onChange={(event) => setHotspotPassword(event.target.value)} minLength={8} maxLength={63} autoComplete="off" /></label>
+                  </fieldset>
+                  <div className="tool-run-row">
+                    <button className="primary" disabled={hotspotBusy || (!hotspot && (!hotspotDevice || !hotspotName.trim() || hotspotPassword.length < 8))} onClick={() => void toggleHotspot()}>{hotspotBusy ? "Working…" : hotspot ? "Stop hotspot" : "Start hotspot"}</button>
+                    {!hotspot && <button className="secondary" disabled={hotspotBusy} onClick={() => void openTethering()}>Refresh adapters</button>}
+                  </div>
+                  {hotspot && <p className="muted">Network {hotspot.ssid}{hotspot.address ? ` · ${hotspot.address}` : ""}</p>}
+                  {hotspotError && <p role="alert" className="diagnostic-result failure">{hotspotError}</p>}
+                </div>}
+                <div className="card injector-form">
+                  <div className="card-heading"><h2>Hotshare</h2><span role="status">{sharingForward ? "Listening" : "Stopped"}</span></div>
+                  <p className="muted">Share the dashboard’s CONNECT destination with TCP clients on a trusted hotspot, Wi-Fi, or tethered network. Any peer that can reach this address can use the forward.</p>
+                  <div className="injector-fields">
+                    {isAndroid && androidTetherAddresses.length > 0 && <label>Detected phone addresses
+                      <select value={androidTetherAddresses.includes(shareAddress) ? shareAddress : ""} disabled={dashboardConnectionBusy || sharingForward} onChange={(event) => setShareAddress(event.target.value)}>
+                        <option value="">Choose an address</option>
+                        {androidTetherAddresses.map((address) => <option key={address}>{address}</option>)}
+                      </select>
+                    </label>}
+                    <label>{isAndroid ? "Phone network IPv4 address" : "This computer’s network IPv4 address"}<input value={shareAddress} onChange={(event) => setShareAddress(event.target.value)} placeholder="192.168.1.10" disabled={dashboardConnectionBusy || sharingForward} /></label>
+                  </div>
+                  <div className="tool-run-row">
+                    <button className="primary" disabled={dashboardConnectionBusy || (!sharingForward && (Boolean(forwardAddress) || !shareAddress.trim() || !dashboardProxyHost.trim() || !dashboardPayload.trim()))} onClick={() => void connect(shareAddress.trim())}>{dashboardConnectionBusy ? "Working…" : sharingForward ? "Stop Hotshare" : "Start Hotshare"}</button>
+                    <button className="secondary" onClick={() => { setDashboardSettingsExpanded(true); setPage("Dashboard"); }}>Connection settings</button>
+                  </div>
+                  {sharingForward && <button className="secondary" onClick={() => void copyForwardAddress()}>{forwardAddress} · Copy</button>}
+                  {forwardAddress && !sharingForward && <p className="muted">Stop the local forward before starting Hotshare.</p>}
+                  {dashboardConnectionStatus === "error" && <p role="alert" className="diagnostic-result failure">{dashboardConnectionLogs[dashboardConnectionLogs.length - 1]?.message}</p>}
+                </div>
+              </div>
+            </section>}
+
+            {injectorTab === "Tools" && toolsView === "diagnostics" && <section className="injector-tools">
+              <div className="tool-section-heading"><button className="secondary" onClick={() => { setToolsView("menu"); setLiveCheck(false); }}>‹ Tools</button><h2>Diagnostics</h2></div>
               <div className="card tool-check-card">
                 <div className="card-heading"><div><h2>Manual endpoint check</h2></div></div>
                 <p className="muted">Enter an endpoint you are authorized to test and choose a protocol for a one-off check. These inputs are independent of saved profiles.</p>
@@ -2549,7 +3099,7 @@ function App() {
               </div>
             </section>}
 
-            {injectorTab === "Log" && <section className="injector-log-view">{diagnosticLogPanel}</section>}
+            {injectorTab === "Log" && <section className="injector-log-view injector-activity-log">{diagnosticLogPanel}</section>}
 
             {injectorTab === "Help" && <section className="injector-help">
               <div className="card">
@@ -2563,7 +3113,6 @@ function App() {
               </div>
             </section>}
           </section>
-        )}
 
         {page === "Payload Generator" && <section className="content payload-page">
           <div className="payload-page-grid">
@@ -2592,39 +3141,18 @@ function App() {
                 : "Preview only. GET, HEAD, and OPTIONS requests are not sent by this build."}</p>
               <div className="tool-run-row">
                 <button className="primary" disabled={!toolPayloadPreview} onClick={copyToolPayload}>Copy request</button>
-                {payloadMethod === "CONNECT" && <button className="secondary" disabled={!toolPayloadPreview} onClick={() => { setToolHost(payloadTargetHost.trim()); setToolPort(payloadTargetPort); setToolProtocol("http-connect"); setLiveCheck(false); setInjectorTab("Tools"); setPage("HTTP Injector"); }}>Use in HTTP CONNECT check</button>}
+                {payloadMethod === "CONNECT" && <button className="secondary" disabled={!toolPayloadPreview || dashboardConnectionBusy || Boolean(forwardAddress)} onClick={() => {
+                  setDashboardPayload([payloadRequestLine, `Host: ${payloadAuthority}`].join("\n"));
+                  setDashboardSettingsExpanded(true);
+                  setPage("Dashboard");
+                }}>Use on dashboard</button>}
+                {payloadMethod === "CONNECT" && <button className="secondary" disabled={!toolPayloadPreview} onClick={() => { setToolHost(payloadTargetHost.trim()); setToolPort(payloadTargetPort); openDiagnostic("http-connect"); setInjectorTab("Tools"); setPage("HTTP Injector"); }}>Use in HTTP CONNECT check</button>}
               </div>
             </div>
           </div>
         </section>}
 
         {page === "Logs" && <section className="content logs-page">{diagnosticLogPanel}</section>}
-
-        {page === "SSL/TLS" && (
-          <section className="content tls-page">
-            <div className="dashboard-intro">
-              <div><h2>TLS diagnostics</h2><p>Verify a server's TLS handshake and certificate chain without sending application data.</p></div>
-              <span className="module-state settings-theme-badge">AVAILABLE IN TOOLS</span>
-            </div>
-            <div className="tls-page-grid">
-              <div className="card">
-                <div className="card-heading"><div><h2>One-off TLS handshake</h2></div><span className="profile-symbol">◇</span></div>
-                <p className="muted">Checks the selected hostname against bundled public certificate roots, then reports the negotiated TLS version and cipher. The connection is closed immediately after the handshake. No HTTP request or persistent tunnel is created.</p>
-                <div className="module-actions">
-                  <button className="primary" onClick={() => { setToolProtocol("tls"); setInjectorTab("Tools"); setPage("HTTP Injector"); }}>Open TLS check</button>
-                  <button className="secondary" onClick={() => setPage("Logs")}>View diagnostic logs</button>
-                </div>
-              </div>
-              <div className="card">
-                <div className="card-heading"><div><h2>Activity</h2></div><span className="system-count">{diagnosticLogs.filter((entry) => entry.protocol === "tls").length} entries</span></div>
-                {diagnosticLogs.filter((entry) => entry.protocol === "tls").slice(0, 6).map((entry) => (
-                  <div className="detail-row" key={entry.id}><span>{entry.message}</span><b className={`log-level ${entry.level.toLowerCase()}`}>{entry.level}</b></div>
-                ))}
-                {diagnosticLogs.every((entry) => entry.protocol !== "tls") && <p className="muted">TLS results will appear here after you run a check.</p>}
-              </div>
-            </div>
-          </section>
-        )}
 
         {page === "Settings" && (
           <section className="content settings-page">
@@ -2673,6 +3201,14 @@ function App() {
                 </div>
               </div>
               <aside className="settings-side">
+                <div className="card dependency-card">
+                  <div className="card-heading"><h2>Dependencies</h2><span className="system-count">{deps.length === 0 ? "Checking" : `${deps.length - missingDeps.length}/${deps.length} ready`}</span></div>
+                  <div className="dependency-list">
+                    {deps.map((dep) => <div key={dep.name}><span className="dependency-name"><i className={dep.available ? "ok-dot" : "warn-dot"} />{dep.name}</span><b className={dep.available ? "ok" : "warn"}>{dep.available ? "Available" : "Missing"}</b></div>)}
+                  </div>
+                  {missingDeps.length > 0 && <p className="muted">Missing engines are reported here. Related features remain unavailable until installed.</p>}
+                  {deps.length === 0 && <p className="muted">Checking installed network engines…</p>}
+                </div>
                 <div className="card">
                   <div className="card-heading"><div><h2>Linux dark theme</h2></div><span className="profile-symbol">◐</span></div>
                   <p className="muted">RustTunnel uses a consistent dark workbench with restrained blue accents. Theme switching is intentionally omitted so pages remain visually consistent.</p>
@@ -2737,7 +3273,7 @@ function App() {
           </section>
         )}
 
-        {page !== "Dashboard" && page !== "Profiles" && page !== "HTTP Injector" && page !== "SSH Settings" && page !== "Device ID" && page !== "Payload Generator" && page !== "sing-box" && page !== "Logs" && page !== "Settings" && page !== "About" && page !== "SSL/TLS" && (
+        {page === "Proxy Manager" && (
           <section className="content module-content">
             <div className="module-grid">
               <div className="card module-summary">
@@ -2783,7 +3319,7 @@ function App() {
             <div className="card-heading"><div><h2>{editor.id ? "Edit profile" : "New profile"}</h2></div><button type="button" className="icon-button" onClick={() => setEditor(null)}>×</button></div>
             <label>Name<input value={editor.name} onChange={(e) => setEditor({ ...editor, name: e.target.value })} /></label>
             <div className="form-row">
-              <label>Engine<select value={editor.engine} onChange={(e) => setEditor({ ...editor, engine: e.target.value })}><option value="proxy">HTTP/SOCKS Proxy</option><option value="ssh">SSH</option><option value="tls">TLS</option><option value="singbox">sing-box</option><option value="xray">Xray</option><option value="wireguard">WireGuard</option><option value="tun">TUN/VPN</option></select></label>
+              <label>Engine<select value={editor.engine} onChange={(e) => setEditor({ ...editor, engine: e.target.value })}><option value="proxy">HTTP/SOCKS Proxy</option><option value="ssh">SSH</option><option value="tls">TLS</option><option value="singbox">sing-box</option><optgroup label="Profile only"><option value="xray">V2Ray / Xray</option><option value="wireguard">WireGuard</option><option value="tun">VPN / TUN</option></optgroup></select></label>
               <label>Group<input value={editor.group} onChange={(e) => setEditor({ ...editor, group: e.target.value })} /></label>
             </div>
             <div className="form-row">
@@ -2800,16 +3336,25 @@ function App() {
         <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && closeRtDialog()}>
           <form className="modal rt-share-modal" onSubmit={(event) => { event.preventDefault(); void submitRtDialog(); }}>
             <div className="card-heading">
-              <div><h2>{shareDialog.mode === "export" ? "Create .rt file" : "Import .rt file"}</h2></div>
+              <div><h2>{shareDialog.mode === "export" ? "Create .rt file" : shareDialog.mode === "import" ? "Import .rt file" : "Start locked profile"}</h2></div>
               <button type="button" className="icon-button" disabled={shareBusy} onClick={closeRtDialog}>×</button>
             </div>
             <p className="muted">
               {shareDialog.mode === "export"
                 ? `Encrypt "${shareDialog.profile.name}" as a portable RustTunnel profile. Injector settings and any password are included inside the encrypted file. Share the passphrase separately.`
-                : `Decrypt "${shareDialog.file.name}" and add it as a new profile. A fresh profile ID will be generated.`}
+                : shareDialog.mode === "import"
+                  ? `Import "${shareDialog.file.name}" using its original sharing mode.`
+                  : `Enter the passphrase for "${shareDialog.profile.name}".`}
             </p>
             {shareDialog.mode === "export" && (
               <div className="rt-export-fields">
+                <label className="rt-device-field">Sharing mode
+                  <select value={shareLocked ? "locked" : "open"} onChange={(event) => setShareLocked(event.target.value === "locked")}>
+                    <option value="open">Open · view and edit after import</option>
+                    {["http-injector", "proxy"].includes(shareDialog.profile.engine) && isObjectRecord(shareDialog.profile.settings.injector) && injectorConfigFor(shareDialog.profile).connectionType === "http-proxy" &&
+                      <option value="locked">Locked · connect with settings hidden</option>}
+                  </select>
+                </label>
                 <label>File name <span className="field-note">.rt is added automatically</span>
                   <input value={shareFileName} maxLength={128} onChange={(event) => setShareFileName(event.target.value)} required />
                 </label>
@@ -2824,14 +3369,14 @@ function App() {
             <label>Passphrase<input type="password" autoComplete="new-password" minLength={12} maxLength={256} value={sharePassphrase} onChange={(event) => { setSharePassphrase(event.target.value); setShareError(""); }} required /></label>
             {shareDialog.mode === "export" && <label>Confirm passphrase<input type="password" autoComplete="new-password" minLength={12} maxLength={256} value={sharePassphraseConfirm} onChange={(event) => { setSharePassphraseConfirm(event.target.value); setShareError(""); }} required /></label>}
             <div className="rt-share-note">
-              {shareDialog.mode === "export"
-                ? "Uses AES-256-GCM encryption. Expiry and installation-ID checks use this app's local clock and storage, so they are not tamper-proof. Installation IDs are app-generated, not hardware IDs."
-                : "Expired or device-restricted files are rejected. Injector passwords remain in memory for this session; other settings are saved locally as JSON and may contain credentials."}
+              {shareDialog.mode === "export" && shareLocked
+                ? "Ruxnet hides the settings and excludes the profile from editing and backups. A recipient with the file and passphrase can decrypt it outside Ruxnet."
+                : "The .rt file is passphrase-encrypted. Expiration and installation restrictions use the receiving app’s clock and installation ID."}
             </div>
             {shareError && <p className="rt-share-error" role="alert">{shareError}</p>}
             <div className="modal-actions">
               <button type="button" className="secondary" disabled={shareBusy} onClick={closeRtDialog}>Cancel</button>
-              <button type="submit" className="primary" disabled={shareBusy}>{shareBusy ? "Working…" : shareDialog.mode === "export" ? "Encrypt and export" : "Decrypt and import"}</button>
+              <button type="submit" className="primary" disabled={shareBusy}>{shareBusy ? "Working…" : shareDialog.mode === "export" ? "Encrypt and export" : shareDialog.mode === "import" ? "Import profile" : "Start connection"}</button>
             </div>
           </form>
         </div>
